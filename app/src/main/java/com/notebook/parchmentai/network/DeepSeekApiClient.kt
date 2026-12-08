@@ -18,7 +18,8 @@ import java.io.IOException
 import java.util.concurrent.TimeUnit
 
 /**
- * DeepSeek API 客户端 (v0.0.3)
+ * DeepSeek API 客户端 (v0.0.5)
+ * 采用自然、直接的同辈（Peer）对话口吻，不搞古风或矫揉造作的文艺腔
  */
 class DeepSeekApiClient(
     @Volatile private var apiKey: String = "",
@@ -81,9 +82,9 @@ class DeepSeekApiClient(
         }
 
         val systemInstruction = if (isEnglishMode) {
-            "You are an ancient, enchanted parchment notebook. Give a concise, elegant, and accurate answer in English (or match the user's question language) within 2-3 sentences, without any pleasantries."
+            "You are a smart, natural, and helpful peer. Answer questions directly in a casual, clear, everyday tone—avoid archaic, overly poetic, or pretentious phrasing, skip pleasantries, and keep it concise within 2-3 sentences."
         } else {
-            "你是一本古老优雅的魔法羊皮纸笔记本。请直接给出凝练、准确、文雅的回答，不写多余的寒暄，字数控制在100字以内。"
+            "你是一个聪明、自然、靠谱的同辈朋友。请用日常、简洁、直接的现代口吻回答问题，不端架子、不用古风或矫揉造作的文艺腔，不写多余寒暄，字数控制在100字以内。"
         }
 
         val root = JSONObject().apply {

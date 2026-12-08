@@ -12,6 +12,7 @@ import com.notebook.parchmentai.model.Stroke
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import java.util.WeakHashMap
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.coroutines.resume
 
@@ -22,6 +23,8 @@ import kotlin.coroutines.resume
 class DigitalInkHelper {
 
     private val recognizerCache = ConcurrentHashMap<String, DigitalInkRecognizer>()
+    // Snapshots contain only pen-up strokes. Reuse their ML Kit points on later pen lifts.
+    private val encodedStrokes = WeakHashMap<Stroke, Ink.Stroke>()
 
     @Volatile
     private var activeLanguageTag: String = "zh-Hans"
@@ -100,11 +103,7 @@ class DigitalInkHelper {
 
         val inkBuilder = Ink.builder()
         for (userStroke in strokes) {
-            val strokeBuilder = Ink.Stroke.builder()
-            for ((px, py, timestamp) in userStroke.points) {
-                strokeBuilder.addPoint(Ink.Point.create(px, py, timestamp))
-            }
-            inkBuilder.addStroke(strokeBuilder.build())
+            inkBuilder.addStroke(encodeFinishedStroke(userStroke))
         }
         val ink = inkBuilder.build()
 
@@ -120,6 +119,16 @@ class DigitalInkHelper {
                         cont.resume(null)
                     }
                 }
+        }
+    }
+
+    private fun encodeFinishedStroke(stroke: Stroke): Ink.Stroke = synchronized(encodedStrokes) {
+        encodedStrokes.getOrPut(stroke) {
+            val builder = Ink.Stroke.builder()
+            for ((x, y, timestamp) in stroke.points) {
+                builder.addPoint(Ink.Point.create(x, y, timestamp))
+            }
+            builder.build()
         }
     }
 

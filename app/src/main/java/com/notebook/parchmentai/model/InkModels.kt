@@ -1,8 +1,10 @@
 package com.notebook.parchmentai.model
 
-import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.drawscope.Stroke as CanvasStroke
 import kotlin.math.abs
 import kotlin.math.atan2
 import kotlin.math.hypot
@@ -19,8 +21,10 @@ data class TimedPoint(
 
 data class CalligraphySegment(
     val path: Path,
-    val strokeWidth: Float
+    val style: CanvasStroke
 )
+
+private fun roundStroke(width: Float) = CanvasStroke(width, cap = StrokeCap.Round, join = StrokeJoin.Round)
 
 /**
  * 支持花体斜尖钢笔 (Chisel Nib Fountain Pen) 动态笔锋与距离降采样的高性能笔迹模型
@@ -30,6 +34,10 @@ class Stroke(
     val baseWidth: Float = 7.5f
 ) {
     val points = mutableListOf<TimedPoint>()
+    var topY = Float.POSITIVE_INFINITY
+        private set
+    val haloStyle = roundStroke(baseWidth * 1.45f)
+    val tipStyle = roundStroke(baseWidth * 0.7f)
     val corePath = Path()
     val segments = mutableListOf<CalligraphySegment>()
 
@@ -46,6 +54,7 @@ class Stroke(
 
         val pt = TimedPoint(x, y, now, pressure)
         points.add(pt)
+        topY = minOf(topY, y)
 
         when (points.size) {
             1 -> {
@@ -62,7 +71,7 @@ class Stroke(
                     moveTo(p0.x, p0.y)
                     lineTo(midX, midY)
                 }
-                segments.add(CalligraphySegment(segPath, lastWidth))
+                segments.add(CalligraphySegment(segPath, roundStroke(lastWidth)))
             }
             else -> {
                 val pPrev = points[points.size - 2]
@@ -92,30 +101,9 @@ class Stroke(
                     moveTo(prevMidX, prevMidY)
                     quadraticBezierTo(pPrev.x, pPrev.y, midX, midY)
                 }
-                segments.add(CalligraphySegment(segPath, smoothWidth))
+                segments.add(CalligraphySegment(segPath, roundStroke(smoothWidth)))
             }
         }
         return true
     }
-}
-
-fun List<Stroke>.calculateBoundingBox(): Rect? {
-    if (isEmpty()) return null
-    var minX = Float.MAX_VALUE
-    var minY = Float.MAX_VALUE
-    var maxX = Float.MIN_VALUE
-    var maxY = Float.MIN_VALUE
-
-    var hasPoints = false
-    for (stroke in this) {
-        for ((px, py) in stroke.points) {
-            hasPoints = true
-            if (px < minX) minX = px
-            if (py < minY) minY = py
-            if (px > maxX) maxX = px
-            if (py > maxY) maxY = py
-        }
-    }
-    if (!hasPoints) return null
-    return Rect(minX, minY, maxX, maxY)
 }

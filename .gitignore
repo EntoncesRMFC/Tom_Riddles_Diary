@@ -1,3 +1,14 @@
-# Project exclude paths
-/.gradle/
-/app/build/
+# Gradle and Android build output
+.gradle/
+.kotlin/
+build/
+/app/release/
+
+# Local SDK, IDE settings, and signing material
+/local.properties
+/.idea/
+*.iml
+*.apk
+*.aab
+*.jks
+*.keystore

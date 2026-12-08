@@ -7,7 +7,6 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.notebook.parchmentai.ml.DigitalInkHelper
 import com.notebook.parchmentai.model.Stroke
-import com.notebook.parchmentai.model.calculateBoundingBox
 import com.notebook.parchmentai.network.DeepSeekApiClient
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -22,7 +21,7 @@ data class EntryItem(
     val id: Long = System.currentTimeMillis(),
     val question: String,
     val answer: String,
-    val position: Offset
+    val desiredY: Float
 )
 
 enum class AppLanguage(
@@ -39,9 +38,9 @@ enum class CalligraphyStyle(
     val labelZh: String,
     val labelEn: String
 ) {
-    CURSIVE_FLOURISH("西洋花体 / 飘逸行书", "Cursive Flourish"),
-    VINTAGE_ITALIC("古典斜体 / 铁胆墨迹", "Vintage Italic"),
-    CLASSIC_QUILL("隽永衬线 / 钢笔手札", "Classic Quill Serif")
+    CURSIVE_FLOURISH("飘逸花体 / 连笔行书", "Cursive Flourish"),
+    VINTAGE_ITALIC("微倾斜体 / 钢笔手写", "Slanted Italic"),
+    CLASSIC_QUILL("利落衬线 / 清晰笔记", "Clean Serif")
 }
 
 enum class ApiKeyStatus {
@@ -76,7 +75,7 @@ class ParchmentViewModel(application: Application) : AndroidViewModel(applicatio
     private val _currentStreamingAnswer = MutableStateFlow("")
     val currentStreamingAnswer: StateFlow<String> = _currentStreamingAnswer.asStateFlow()
 
-    private val _activeAnswerPosition = MutableStateFlow(Offset(60f, 300f))
+    private val _activeAnswerPosition = MutableStateFlow(Offset(56f, 180f))
     val activeAnswerPosition: StateFlow<Offset> = _activeAnswerPosition.asStateFlow()
 
     private val _calligraphyStyle = MutableStateFlow(CalligraphyStyle.CURSIVE_FLOURISH)
@@ -185,16 +184,9 @@ class ParchmentViewModel(application: Application) : AndroidViewModel(applicatio
     fun processFinishedStrokes(strokes: List<Stroke>) {
         if (strokes.isEmpty()) return
 
-        val boundingBox = strokes.calculateBoundingBox()
-        val targetPos = if (boundingBox != null) {
-            Offset(
-                x = 56f,
-                y = boundingBox.top.coerceAtLeast(100f)
-            )
-        } else {
-            Offset(56f, 260f)
-        }
-        _activeAnswerPosition.value = targetPos
+        val top = strokes.minOf { it.topY }
+        val desiredTopY = if (top.isFinite()) top.coerceAtLeast(48f) else 180f
+        _activeAnswerPosition.value = Offset(56f, desiredTopY)
 
         viewModelScope.launch {
             _appState.value = AppState.Recognizing
@@ -219,7 +211,7 @@ class ParchmentViewModel(application: Application) : AndroidViewModel(applicatio
 
             val currentKey = deepSeekClient.getApiKey()
             if (currentKey.isBlank() || _apiKeyStatus.value == ApiKeyStatus.MISSING || _apiKeyStatus.value == ApiKeyStatus.INVALID) {
-                commitEntry(finalQuestion, OUT_OF_INK_MESSAGE, targetPos)
+                commitEntry(finalQuestion, OUT_OF_INK_MESSAGE, desiredTopY)
                 return@launch
             }
 
@@ -227,7 +219,7 @@ class ParchmentViewModel(application: Application) : AndroidViewModel(applicatio
                 val validNow = deepSeekClient.verifyApiKey(currentKey)
                 _apiKeyStatus.value = if (validNow) ApiKeyStatus.VALID else ApiKeyStatus.INVALID
                 if (!validNow) {
-                    commitEntry(finalQuestion, OUT_OF_INK_MESSAGE, targetPos)
+                    commitEntry(finalQuestion, OUT_OF_INK_MESSAGE, desiredTopY)
                     return@launch
                 }
             }
@@ -255,15 +247,15 @@ class ParchmentViewModel(application: Application) : AndroidViewModel(applicatio
                 sb.toString()
             }
 
-            commitEntry(finalQuestion, finalAnswer, targetPos)
+            commitEntry(finalQuestion, finalAnswer, desiredTopY)
         }
     }
 
-    private fun commitEntry(question: String, answer: String, position: Offset) {
+    private fun commitEntry(question: String, answer: String, desiredY: Float) {
         _entries.value = _entries.value + EntryItem(
             question = question,
             answer = answer,
-            position = position
+            desiredY = desiredY
         )
         _currentStreamingAnswer.value = ""
         _currentQuestionText.value = ""
