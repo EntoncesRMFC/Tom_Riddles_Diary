@@ -2,13 +2,16 @@ package com.notebook.parchmentai.ui
 
 import android.graphics.RenderEffect
 import android.graphics.RuntimeShader
+import android.os.SystemClock
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.drag
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -22,6 +25,7 @@ import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.snapshots.SnapshotStateList
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawWithCache
@@ -34,6 +38,9 @@ import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.Layout
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
@@ -42,16 +49,18 @@ import androidx.compose.ui.text.style.TextGeometricTransform
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.notebook.parchmentai.model.Stroke
+import com.notebook.parchmentai.network.ReplyFailure
 import com.notebook.parchmentai.shader.INK_DISSOLVE_SHADER
 import com.notebook.parchmentai.viewmodel.ApiKeyStatus
 import com.notebook.parchmentai.viewmodel.AppLanguage
 import com.notebook.parchmentai.viewmodel.CalligraphyStyle
 import com.notebook.parchmentai.viewmodel.EntryItem
+import com.notebook.parchmentai.viewmodel.InkModelStatus
 import com.notebook.parchmentai.viewmodel.ParchmentViewModel
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import kotlin.time.Duration.Companion.milliseconds
 
 @Composable
 fun ParchmentNotebookScreen(
@@ -63,6 +72,7 @@ fun ParchmentNotebookScreen(
     val apiKeyStatus by viewModel.apiKeyStatus.collectAsState()
 
     var showSettingsPage by remember { mutableStateOf(false) }
+    val strokes = remember { mutableStateListOf<Stroke>() }
 
     if (showSettingsPage) {
         ParchmentSettingsScreen(
@@ -78,6 +88,8 @@ fun ParchmentNotebookScreen(
     } else {
         NotebookCanvasMainContent(
             viewModel = viewModel,
+            strokes = strokes,
+            apiKeyStatus = apiKeyStatus,
             onOpenSettings = { showSettingsPage = true }
         )
     }
@@ -86,22 +98,57 @@ fun ParchmentNotebookScreen(
 @Composable
 private fun NotebookCanvasMainContent(
     viewModel: ParchmentViewModel,
+    strokes: SnapshotStateList<Stroke>,
+    apiKeyStatus: ApiKeyStatus,
     onOpenSettings: () -> Unit
 ) {
     val coroutineScope = rememberCoroutineScope()
     val entries by viewModel.entries.collectAsState()
-    val questionText by viewModel.currentQuestionText.collectAsState()
-    val streamingAnswer by viewModel.currentStreamingAnswer.collectAsState()
-    val streamingPos by viewModel.activeAnswerPosition.collectAsState()
+    val modelStatus by viewModel.modelStatus.collectAsState()
     val calligraphyStyle by viewModel.calligraphyStyle.collectAsState()
     val appLanguage by viewModel.appLanguage.collectAsState()
+    val isEn = appLanguage == AppLanguage.EN
 
-    val isEn = (appLanguage == AppLanguage.EN)
-
-    val strokes = remember { mutableStateListOf<Stroke>() }
     var fadingStrokes by remember { mutableStateOf(emptyList<Stroke>()) }
     var currentStroke by remember { mutableStateOf<Stroke?>(null, neverEqualPolicy()) }
-    var debounceJob by remember { mutableStateOf<Job?>(null) }
+    var recognitionJob by remember { mutableStateOf<Job?>(null) }
+    var recognizing by remember { mutableStateOf(false) }
+    var recognitionFailed by remember { mutableStateOf(false) }
+    val timing = remember { HandwritingTiming() }
+
+    fun stopRecognition() {
+        recognitionJob?.cancel()
+        recognitionJob = null
+        recognizing = false
+        recognitionFailed = false
+    }
+
+    fun submitInk(waitMillis: Long, penUpAt: Long? = null) {
+        stopRecognition()
+        if (strokes.isEmpty() || modelStatus != InkModelStatus.READY) return
+        val snapshot = strokes.toList()
+        val language = appLanguage
+        recognitionJob = coroutineScope.launch {
+            val recognition = async {
+                delay(minOf(140L, waitMillis))
+                val question = viewModel.recognizeQuestion(snapshot, language)
+                question to SystemClock.uptimeMillis()
+            }
+            delay(waitMillis)
+            recognizing = !recognition.isCompleted
+            val (question, recognizedAt) = recognition.await()
+            recognizing = false
+            recognitionJob = null
+            if (question == null) {
+                recognitionFailed = true
+            } else {
+                fadingStrokes = snapshot
+                strokes.clear()
+                timing.reset()
+                viewModel.submitQuestion(question, snapshot, penUpAt, waitMillis, recognizedAt)
+            }
+        }
+    }
 
     val dissolveAnim = remember { Animatable(0f) }
     val runtimeShader = remember { RuntimeShader(INK_DISSOLVE_SHADER) }
@@ -148,58 +195,41 @@ private fun NotebookCanvasMainContent(
                 }
             }
     ) {
-        // 1. 智能防重叠回答排版层（在原有字迹上书写时自动顺延至旧回答下方，绝不覆盖）
-        NonOverlappingAnswersLayer(
-            entries = entries,
-            activeQuestion = questionText,
-            activeStreamingAnswer = streamingAnswer,
-            activeDesiredY = streamingPos.y,
-            textStyle = answerTextStyle
-        )
-
-        // 2. 手写输入与 AGSL 墨水溶解画布层
         Box(
             modifier = Modifier
                 .fillMaxSize()
                 .pointerInput(Unit) {
-                    detectDragGestures(
-                        onDragStart = { offset ->
-                            debounceJob?.cancel()
-                            viewModel.onUserStartWriting()
-                            val stroke = Stroke().apply {
-                                addPoint(offset.x, offset.y)
-                            }
-                            currentStroke = stroke
-                        },
-                        onDrag = { change, _ ->
+                    awaitEachGesture {
+                        val down = awaitFirstDown()
+                        stopRecognition()
+                        timing.penDown(SystemClock.uptimeMillis())
+                        down.consume()
+                        viewModel.onUserStartWriting()
+                        val stroke = Stroke().apply { addPoint(down.position.x, down.position.y) }
+                        currentStroke = stroke
+                        val finished = drag(down.id) { change ->
                             change.consume()
-                            val stroke = currentStroke
-                            if (stroke != null && stroke.addPoint(change.position.x, change.position.y)) {
-                                currentStroke = stroke
-                            }
-                        },
-                        onDragEnd = {
-                            currentStroke?.let { strokes.add(it) }
-                            currentStroke = null
-                            val snapshot = strokes.toList()
-                            viewModel.triggerSpeculativeRecognition(snapshot)
-
-                            debounceJob = coroutineScope.launch {
-                                delay(680.milliseconds)
-                                if (snapshot.isNotEmpty()) {
-                                    fadingStrokes = snapshot
-                                    strokes.clear()
-                                    viewModel.processFinishedStrokes(snapshot)
-                                }
-                            }
-                        },
-                        onDragCancel = {
-                            currentStroke?.let { strokes.add(it) }
-                            currentStroke = null
+                            if (stroke.addPoint(change.position.x, change.position.y)) currentStroke = stroke
                         }
-                    )
+                        strokes.add(stroke)
+                        currentStroke = null
+                        if (finished) {
+                            val penUpAt = SystemClock.uptimeMillis()
+                            val waitMillis = timing.penUp(penUpAt, appLanguage == AppLanguage.EN)
+                            submitInk(waitMillis, penUpAt)
+                        }
+                    }
                 }
         ) {
+            NonOverlappingAnswersLayer(
+                entries = entries,
+                isEn = isEn,
+                apiKeyStatus = apiKeyStatus,
+                textStyle = answerTextStyle,
+                onRetryReply = viewModel::retryReply,
+                onOpenSettings = onOpenSettings
+            )
+
             if (fadingStrokes.isNotEmpty()) {
                 LaunchedEffect(fadingStrokes) {
                     dissolveAnim.snapTo(0f)
@@ -228,6 +258,46 @@ private fun NotebookCanvasMainContent(
             }
         }
 
+        val notice = when {
+            modelStatus == InkModelStatus.CHECKING -> if (isEn) "Preparing handwriting recognition…" else "正在准备手写识别…"
+            modelStatus == InkModelStatus.DOWNLOADING -> if (isEn) "Downloading handwriting model…" else "正在下载手写模型…"
+            modelStatus == InkModelStatus.FAILED -> if (isEn) "Could not load the handwriting model. Check your connection." else "无法加载手写模型，请检查网络。"
+            recognizing -> if (isEn) "Reading your handwriting…" else "正在识别笔迹…"
+            recognitionFailed -> if (isEn) "No text recognized. Keep writing or retry." else "未能识别文字，可继续书写或重试。"
+            strokes.isNotEmpty() && recognitionJob == null && currentStroke == null ->
+                if (isEn) "Your handwriting is ready to be read." else "笔迹已保留，可以继续书写或识别。"
+            else -> null
+        }
+        if (notice != null) {
+            val busy = recognizing || modelStatus == InkModelStatus.CHECKING || modelStatus == InkModelStatus.DOWNLOADING
+            Surface(
+                color = Color(0xFFF3E7CA),
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.align(Alignment.TopCenter).padding(12.dp)
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    if (busy) {
+                        CircularProgressIndicator(Modifier.size(16.dp), color = Color(0xFF6D4C41), strokeWidth = 2.dp)
+                    }
+                    Text(
+                        text = notice,
+                        modifier = Modifier.weight(1f, fill = false).semantics { liveRegion = LiveRegionMode.Polite },
+                        color = Color(0xFF5D4037),
+                        fontSize = 13.sp
+                    )
+                    if (modelStatus == InkModelStatus.FAILED) {
+                        TextButton(onClick = viewModel::loadLanguageModel) { Text(if (isEn) "Retry" else "重试") }
+                    } else if (!busy) {
+                        TextButton(onClick = { submitInk(0L) }) { Text(if (isEn) "Recognize" else "识别") }
+                    }
+                }
+            }
+        }
+
         // 3. 屏幕右下角半透明悬浮控制按钮（清屏键 + 设置键 + 版本号暗印）
         Column(
             horizontalAlignment = Alignment.End,
@@ -243,7 +313,8 @@ private fun NotebookCanvasMainContent(
                 // 半透明清屏按钮
                 Surface(
                     onClick = {
-                        debounceJob?.cancel()
+                        stopRecognition()
+                        timing.reset()
                         strokes.clear()
                         currentStroke = null
                         fadingStrokes = emptyList()
@@ -298,10 +369,8 @@ private fun DrawScope.drawInkStroke(stroke: Stroke) {
         style = stroke.haloStyle
     )
     if (stroke.segments.isEmpty()) {
-        drawPath(
-            stroke.corePath, stroke.color,
-            style = stroke.tipStyle
-        )
+        val point = stroke.points.first()
+        drawCircle(stroke.color, radius = stroke.tipStyle.width / 2f, center = Offset(point.x, point.y))
     } else {
         for (segment in stroke.segments) {
             drawPath(segment.path, stroke.color, style = segment.style)
@@ -312,41 +381,29 @@ private fun DrawScope.drawInkStroke(stroke: Stroke) {
 @Composable
 private fun NonOverlappingAnswersLayer(
     entries: List<EntryItem>,
-    activeQuestion: String,
-    activeStreamingAnswer: String,
-    activeDesiredY: Float,
-    textStyle: TextStyle
+    isEn: Boolean,
+    apiKeyStatus: ApiKeyStatus,
+    textStyle: TextStyle,
+    onRetryReply: (Long) -> Unit,
+    onOpenSettings: () -> Unit
 ) {
-    val hasActiveStreaming = activeQuestion.isNotEmpty() || activeStreamingAnswer.isNotEmpty()
-    val desiredYs = remember(entries, hasActiveStreaming, activeDesiredY) {
-        buildList {
-            for (item in entries) {
-                add(item.desiredY)
-            }
-            if (hasActiveStreaming) {
-                add(activeDesiredY)
-            }
-        }
-    }
-
     Layout(
         modifier = Modifier
             .fillMaxSize()
             .padding(start = 42.dp, end = 28.dp),
         content = {
-            for ((_, question, answer, _) in entries) {
-                AnswerEntryBlock(
-                    question = question,
-                    answer = answer,
-                    textStyle = textStyle
-                )
-            }
-            if (hasActiveStreaming) {
-                AnswerEntryBlock(
-                    question = activeQuestion,
-                    answer = activeStreamingAnswer,
-                    textStyle = textStyle
-                )
+            for (entry in entries) {
+                key(entry.id) {
+                    val needsKey = (entry.failure == ReplyFailure.MISSING_KEY || entry.failure == ReplyFailure.AUTHENTICATION) &&
+                        (apiKeyStatus == ApiKeyStatus.MISSING || apiKeyStatus == ApiKeyStatus.INVALID)
+                    AnswerEntryBlock(
+                        entry = entry,
+                        isEn = isEn,
+                        textStyle = textStyle,
+                        needsKey = needsKey,
+                        onRetry = if (needsKey) onOpenSettings else { { onRetryReply(entry.id) } }
+                    )
+                }
             }
         }
     ) { measurables, constraints ->
@@ -359,7 +416,7 @@ private fun NonOverlappingAnswersLayer(
 
         val placement = AnswerPlacement(topMarginPx, itemGapPx)
         val resolvedTops = IntArray(placeables.size) { i ->
-            placement.place(desiredYs[i].toInt(), placeables[i].height)
+            placement.place(entries[i].desiredY.toInt(), placeables[i].height)
         }
 
         val availableHeight = (constraints.maxHeight - bottomMarginPx).coerceAtLeast(topMarginPx)
@@ -376,28 +433,62 @@ private fun NonOverlappingAnswersLayer(
 
 @Composable
 private fun AnswerEntryBlock(
-    question: String,
-    answer: String,
-    textStyle: TextStyle
+    entry: EntryItem,
+    isEn: Boolean,
+    textStyle: TextStyle,
+    needsKey: Boolean,
+    onRetry: () -> Unit
 ) {
     Column(modifier = Modifier.fillMaxWidth()) {
-        if (question.isNotEmpty()) {
-            Text(
-                text = "Q: $question",
-                fontSize = 13.sp,
-                fontFamily = FontFamily.Serif,
-                fontStyle = FontStyle.Italic,
-                color = Color(0xFF795548).copy(alpha = 0.8f)
-            )
-            Spacer(modifier = Modifier.height(3.dp))
+        Text(
+            text = "Q: ${entry.question}",
+            fontSize = 13.sp,
+            fontFamily = FontFamily.Serif,
+            fontStyle = FontStyle.Italic,
+            color = Color(0xFF795548).copy(alpha = 0.8f)
+        )
+        Spacer(modifier = Modifier.height(3.dp))
+        if (entry.answer.isNotEmpty()) {
+            Text(text = entry.answer, style = textStyle)
         }
-        if (answer.isNotEmpty()) {
+        if (entry.replying && entry.answer.isEmpty()) {
             Text(
-                text = answer,
-                style = textStyle
+                text = if (isEn) "Waiting for a reply…" else "正在等待回信…",
+                style = MaterialTheme.typography.bodySmall,
+                color = Color(0xFF795548)
             )
+        }
+        if (entry.failure != null) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    text = entry.failure.message(isEn),
+                    modifier = Modifier.weight(1f),
+                    fontSize = 13.sp,
+                    color = Color(0xFF795548)
+                )
+                TextButton(onClick = onRetry) {
+                    Text(
+                        if (needsKey) {
+                            if (isEn) "Settings" else "设置"
+                        } else {
+                            if (isEn) "Retry" else "重试"
+                        }
+                    )
+                }
+            }
         }
     }
+}
+
+private fun ReplyFailure.message(isEn: Boolean): String = when (this) {
+    ReplyFailure.MISSING_KEY -> if (isEn) "Add a DeepSeek API key to receive a reply." else "添加 DeepSeek API 密钥后即可接收回信。"
+    ReplyFailure.AUTHENTICATION -> if (isEn) "DeepSeek rejected the API key." else "DeepSeek 密钥验证失败。"
+    ReplyFailure.BALANCE -> if (isEn) "Your DeepSeek balance is too low." else "DeepSeek 余额不足。"
+    ReplyFailure.RATE_LIMIT -> if (isEn) "DeepSeek rate limit reached. Try again shortly." else "请求过于频繁，请稍后重试。"
+    ReplyFailure.TIMEOUT -> if (isEn) "The reply timed out." else "等待回信超时。"
+    ReplyFailure.NETWORK -> if (isEn) "Could not connect to DeepSeek." else "无法连接 DeepSeek，请检查网络。"
+    ReplyFailure.SERVICE -> if (isEn) "DeepSeek could not process the request." else "DeepSeek 暂时无法处理请求。"
+    ReplyFailure.INCOMPLETE -> if (isEn) "The reply did not finish." else "回信未完整送达，请重试。"
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -468,9 +559,9 @@ private fun ParchmentSettingsScreen(
                     Spacer(modifier = Modifier.height(6.dp))
                     Text(
                         text = if (isEn) {
-                            "Switches both notebook interface language and offline ML Kit handwriting model."
+                            "Changes the interface and handwriting language. The first use of each language requires a model download."
                         } else {
-                            "同时切换界面语言与底层离线手写识别模型（首次切换英文模型会自动静默下载）。"
+                            "同时切换界面和手写识别语言。首次使用该语言时需要下载模型。"
                         },
                         fontSize = 12.sp,
                         color = Color(0xFF6D4C41)
@@ -558,9 +649,9 @@ private fun ParchmentSettingsScreen(
                     Spacer(modifier = Modifier.height(6.dp))
                     Text(
                         text = if (isEn) {
-                            "If the API key is empty or invalid, the notebook will always reply: '我胸中笔墨已尽'."
+                            "Use your own DeepSeek API key to receive replies."
                         } else {
-                            "保存时将自动检测密钥可用性。若未填写或密钥不可用，将一律回答：“我胸中笔墨已尽”。"
+                            "填写自己的 DeepSeek API 密钥后即可接收回信。"
                         },
                         fontSize = 12.sp,
                         color = Color(0xFF6D4C41)
@@ -623,13 +714,20 @@ private fun ParchmentSettingsScreen(
                                     Spacer(Modifier.width(6.dp))
                                     Text(
                                         text = if (isEn) {
-                                            "Invalid Key -> Replies '我胸中笔墨已尽'"
+                                            "Invalid API key"
                                         } else {
-                                            "密钥不可用（将回答“我胸中笔墨已尽”）"
+                                            "密钥无效"
                                         },
                                         fontSize = 13.sp,
                                         fontWeight = FontWeight.SemiBold,
                                         color = Color(0xFFC62828)
+                                    )
+                                }
+                                ApiKeyStatus.UNAVAILABLE -> {
+                                    Text(
+                                        text = if (isEn) "Verification unavailable. Try again." else "暂时无法验证，请重试。",
+                                        fontSize = 13.sp,
+                                        color = Color(0xFF8D6E63)
                                     )
                                 }
                                 ApiKeyStatus.MISSING -> {
@@ -642,9 +740,9 @@ private fun ParchmentSettingsScreen(
                                     Spacer(Modifier.width(6.dp))
                                     Text(
                                         text = if (isEn) {
-                                            "Not Set -> Replies '我胸中笔墨已尽'"
+                                            "API key not set"
                                         } else {
-                                            "未配置密钥（将回答“我胸中笔墨已尽”）"
+                                            "未配置密钥"
                                         },
                                         fontSize = 13.sp,
                                         color = Color(0xFF8D6E63)

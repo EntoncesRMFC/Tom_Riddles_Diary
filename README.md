@@ -4,12 +4,12 @@
 
 ## 简体中文
 
-Parchment AI 是一款以汤姆·里德尔的日记为灵感的 Android 手写应用。在羊皮纸上写下问题，停笔约 680 毫秒后，墨迹会逐渐消散，DeepSeek 的回复会像回信一样浮现在纸上。
+Parchment AI 是一款以汤姆·里德尔的日记为灵感的 Android 手写应用。在羊皮纸上写下问题，停笔后系统自动识别。识别成功时墨迹逐渐消散，DeepSeek 的回复会像回信一样浮现在纸上。
 
 ### 功能
 
-- 支持简体中文和英文手写识别，可在应用设置中切换识别语言和界面语言。Google ML Kit 首次使用某个语言时需要联网下载模型，下载后可在设备端识别笔迹。
-- 通过 DeepSeek API 流式显示回复。每次请求只发送当前一轮识别出的文字，纸面上的先前问答不会发送给服务端。问答记录保留在当前会话内。
+- 支持简体中文和英文手写识别。首次使用某个语言时需联网下载模型，下载后可在设备端识别。下载失败可重试，识别失败时可以继续补写。
+- 通过 DeepSeek API 流式显示回复。每次请求发送当前一轮识别出的文字，问答记录保留在当前会话内。回信失败时可重试对应条目，清屏会取消进行中的请求。
 - 模拟钢笔笔锋与墨水消散效果，提供三种回复字体样式。
 
 ### 构建与使用
@@ -32,12 +32,12 @@ Parchment AI 是一款以汤姆·里德尔的日记为灵感的 Android 手写�
 
 ## English
 
-Parchment AI is an Android handwriting app inspired by Tom Riddle’s diary. Write a question on the parchment and pause for about 680 ms. The ink fades, and DeepSeek’s reply appears on the page as it streams in.
+Parchment AI is an Android handwriting app inspired by Tom Riddle’s diary. Write a question on the parchment and pause for recognition. Once the app recognizes your handwriting, the ink fades and DeepSeek’s reply streams onto the page.
 
 ### Features
 
-- Switch between Simplified Chinese and English for both handwriting recognition and the interface. Google ML Kit downloads each language model on first use and then recognizes handwriting on the device.
-- Replies stream through the DeepSeek API. Each request sends only the recognized text from the current turn. Earlier entries stay on the page for the current session.
+- Switch between Simplified Chinese and English. The app downloads each handwriting model on first use, then recognizes strokes on the device. Retry a failed download or keep writing if the app cannot recognize the ink.
+- Replies stream through the DeepSeek API. Each request sends the recognized text from the current turn, and entries stay on the page for the current session. You can retry an individual reply. Clearing the page cancels replies in progress.
 - Simulated fountain-pen strokes, an ink-dissolve animation, and three reply type styles.
 
 ### Build and run

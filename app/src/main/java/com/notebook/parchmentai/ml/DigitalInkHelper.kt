@@ -1,20 +1,21 @@
 package com.notebook.parchmentai.ml
 
+import com.google.android.gms.tasks.Task
 import com.google.mlkit.common.model.DownloadConditions
 import com.google.mlkit.common.model.RemoteModelManager
-import com.google.mlkit.vision.digitalink.DigitalInkRecognition
-import com.google.mlkit.vision.digitalink.DigitalInkRecognitionModel
-import com.google.mlkit.vision.digitalink.DigitalInkRecognitionModelIdentifier
-import com.google.mlkit.vision.digitalink.DigitalInkRecognizer
-import com.google.mlkit.vision.digitalink.DigitalInkRecognizerOptions
-import com.google.mlkit.vision.digitalink.Ink
+import com.google.mlkit.vision.digitalink.recognition.DigitalInkRecognition
+import com.google.mlkit.vision.digitalink.recognition.DigitalInkRecognitionModel
+import com.google.mlkit.vision.digitalink.recognition.DigitalInkRecognitionModelIdentifier
+import com.google.mlkit.vision.digitalink.recognition.DigitalInkRecognizer
+import com.google.mlkit.vision.digitalink.recognition.DigitalInkRecognizerOptions
+import com.google.mlkit.vision.digitalink.recognition.Ink
 import com.notebook.parchmentai.model.Stroke
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import java.util.WeakHashMap
-import java.util.concurrent.ConcurrentHashMap
 import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 
 /**
  * Google ML Kit 离线手写数字墨水识别封装
@@ -22,104 +23,33 @@ import kotlin.coroutines.resume
  */
 class DigitalInkHelper {
 
-    private val recognizerCache = ConcurrentHashMap<String, DigitalInkRecognizer>()
+    private val recognizers = mutableMapOf<String, DigitalInkRecognizer>()
     // Snapshots contain only pen-up strokes. Reuse their ML Kit points on later pen lifts.
     private val encodedStrokes = WeakHashMap<Stroke, Ink.Stroke>()
 
-    @Volatile
-    private var activeLanguageTag: String = "zh-Hans"
+    suspend fun loadModel(languageTag: String, onDownloading: () -> Unit) {
+        if (languageTag in recognizers) return
 
-    @Volatile
-    private var isModelReady = false
-
-    fun switchLanguageModel(languageTag: String, onReady: (Boolean) -> Unit) {
-        activeLanguageTag = languageTag
-        if (recognizerCache.containsKey(languageTag)) {
-            isModelReady = true
-            onReady(true)
-            return
+        val identifier = requireNotNull(DigitalInkRecognitionModelIdentifier.fromLanguageTag(languageTag))
+        val model = DigitalInkRecognitionModel.builder(identifier).build()
+        val manager = RemoteModelManager.getInstance()
+        if (!manager.isModelDownloaded(model).awaitResult()) {
+            onDownloading()
+            manager.download(model, DownloadConditions.Builder().build()).awaitResult()
         }
-
-        isModelReady = false
-        val modelIdentifier: DigitalInkRecognitionModelIdentifier? = try {
-            DigitalInkRecognitionModelIdentifier.fromLanguageTag(languageTag)
-        } catch (_: Exception) {
-            null
-        }
-
-        if (modelIdentifier == null) {
-            onReady(false)
-            return
-        }
-
-        val model = DigitalInkRecognitionModel.builder(modelIdentifier).build()
-        val remoteModelManager = RemoteModelManager.getInstance()
-
-        remoteModelManager.isModelDownloaded(model)
-            .addOnSuccessListener { downloaded ->
-                if (downloaded) {
-                    setupRecognizer(languageTag, model, onReady)
-                } else {
-                    val conditions = DownloadConditions.Builder().build()
-                    remoteModelManager.download(model, conditions)
-                        .addOnSuccessListener {
-                            setupRecognizer(languageTag, model, onReady)
-                        }
-                        .addOnFailureListener {
-                            onReady(false)
-                        }
-                }
-            }
-            .addOnFailureListener {
-                onReady(false)
-            }
-    }
-
-    private fun setupRecognizer(
-        languageTag: String,
-        model: DigitalInkRecognitionModel,
-        onReady: (Boolean) -> Unit
-    ) {
-        val client = DigitalInkRecognition.getClient(
+        recognizers[languageTag] = DigitalInkRecognition.getClient(
             DigitalInkRecognizerOptions.builder(model).build()
         )
-        recognizerCache[languageTag] = client
-        if (activeLanguageTag == languageTag) {
-            isModelReady = true
-        }
-        val warmupInk = Ink.builder().addStroke(
-            Ink.Stroke.builder().addPoint(Ink.Point.create(0f, 0f, 0L)).build()
-        ).build()
-        client.recognize(warmupInk).addOnCompleteListener {
-            onReady(true)
-        }
     }
 
-    suspend fun recognizeStrokes(strokes: List<Stroke>): String? = withContext(Dispatchers.Default) {
-        val currentRecognizer = recognizerCache[activeLanguageTag]
-        if (!isModelReady || currentRecognizer == null || strokes.isEmpty()) {
-            return@withContext null
+    suspend fun recognizeStrokes(languageTag: String, strokes: List<Stroke>): String? {
+        val recognizer = recognizers[languageTag] ?: return null
+        val ink = withContext(Dispatchers.Default) {
+            val builder = Ink.builder()
+            for (stroke in strokes) builder.addStroke(encodeFinishedStroke(stroke))
+            builder.build()
         }
-
-        val inkBuilder = Ink.builder()
-        for (userStroke in strokes) {
-            inkBuilder.addStroke(encodeFinishedStroke(userStroke))
-        }
-        val ink = inkBuilder.build()
-
-        suspendCancellableCoroutine { cont ->
-            currentRecognizer.recognize(ink)
-                .addOnSuccessListener { result ->
-                    if (cont.isActive) {
-                        cont.resume(result.candidates.firstOrNull()?.text)
-                    }
-                }
-                .addOnFailureListener {
-                    if (cont.isActive) {
-                        cont.resume(null)
-                    }
-                }
-        }
+        return recognizer.recognize(ink).awaitResult().candidates.firstOrNull()?.text
     }
 
     private fun encodeFinishedStroke(stroke: Stroke): Ink.Stroke = synchronized(encodedStrokes) {
@@ -133,9 +63,18 @@ class DigitalInkHelper {
     }
 
     fun close() {
-        for (r in recognizerCache.values) {
+        for (r in recognizers.values) {
             r.close()
         }
-        recognizerCache.clear()
+        recognizers.clear()
+    }
+}
+
+private suspend fun <T> Task<T>.awaitResult(): T = suspendCancellableCoroutine { continuation ->
+    addOnCompleteListener { task ->
+        when {
+            task.isSuccessful -> continuation.resume(task.result)
+            else -> continuation.resumeWithException(task.exception ?: IllegalStateException("ML Kit task failed"))
+        }
     }
 }

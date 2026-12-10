@@ -5,7 +5,7 @@ import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.flow.flowOn
-import kotlinx.coroutines.withContext
+import kotlinx.coroutines.suspendCancellableCoroutine
 import okhttp3.*
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.RequestBody.Companion.toRequestBody
@@ -13,16 +13,32 @@ import okhttp3.sse.EventSource
 import okhttp3.sse.EventSourceListener
 import okhttp3.sse.EventSources
 import org.json.JSONArray
+import org.json.JSONException
 import org.json.JSONObject
 import java.io.IOException
+import java.net.SocketTimeoutException
 import java.util.concurrent.TimeUnit
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 
-/**
- * DeepSeek API 客户端 (v0.0.5)
- * 采用自然、直接的同辈（Peer）对话口吻，不搞古风或矫揉造作的文艺腔
- */
+enum class ReplyFailure {
+    MISSING_KEY, AUTHENTICATION, BALANCE, RATE_LIMIT, TIMEOUT, NETWORK, SERVICE, INCOMPLETE;
+
+    companion object {
+        fun fromHttp(status: Int): ReplyFailure = when (status) {
+            401 -> AUTHENTICATION
+            402 -> BALANCE
+            408, 504 -> TIMEOUT
+            429 -> RATE_LIMIT
+            else -> SERVICE
+        }
+    }
+}
+
+class DeepSeekException(val failure: ReplyFailure, cause: Throwable? = null) :
+    IOException(failure.name, cause)
+
 class DeepSeekApiClient(
-    @Volatile private var apiKey: String = "",
     private val baseUrl: String = "https://api.deepseek.com/chat/completions",
     private val modelsUrl: String = "https://api.deepseek.com/models"
 ) {
@@ -37,47 +53,43 @@ class DeepSeekApiClient(
     private val eventSourceFactory = EventSources.createFactory(client)
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
 
-    fun getApiKey(): String = apiKey
-
-    fun updateApiKey(key: String) {
-        this.apiKey = key.trim()
+    suspend fun verifyApiKey(key: String): ReplyFailure? {
+        if (!isValidHeaderValue(key)) return ReplyFailure.AUTHENTICATION
+        val request = Request.Builder()
+            .url(modelsUrl)
+            .header("Authorization", "Bearer $key")
+            .get()
+            .build()
+        return try {
+            val status = responseCode(request)
+            if (status in 200..299) null else ReplyFailure.fromHttp(status)
+        } catch (error: IOException) {
+            transportFailure(error)
+        }
     }
 
-    suspend fun verifyApiKey(candidateKey: String = apiKey): Boolean = withContext(Dispatchers.IO) {
-        val cleanKey = candidateKey.trim()
-        if (cleanKey.isBlank() || cleanKey == "YOUR_DEEPSEEK_API_KEY") {
-            return@withContext false
-        }
+    suspend fun warmUpConnection() {
         try {
-            val req = Request.Builder()
-                .url(modelsUrl)
-                .addHeader("Authorization", "Bearer $cleanKey")
-                .addHeader("Accept", "application/json")
-                .get()
-                .build()
-            client.newCall(req).execute().use { response ->
-                return@withContext response.isSuccessful
+            responseCode(Request.Builder().url(baseUrl).head().build())
+        } catch (_: IOException) {
+            // A subsequent reply request can still establish its own connection.
+        }
+    }
+
+    private suspend fun responseCode(request: Request): Int = suspendCancellableCoroutine { continuation ->
+        val call = client.newCall(request)
+        continuation.invokeOnCancellation { call.cancel() }
+        call.enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) = continuation.resumeWithException(e)
+            override fun onResponse(call: Call, response: Response) {
+                response.use { continuation.resume(it.code) }
             }
-        } catch (_: Exception) {
-            return@withContext false
-        }
+        })
     }
 
-    suspend fun warmUpConnection() = withContext(Dispatchers.IO) {
-        try {
-            val req = Request.Builder()
-                .url("https://api.deepseek.com/")
-                .head()
-                .build()
-            client.newCall(req).execute().close()
-        } catch (_: Exception) {
-        }
-    }
-
-    fun streamChat(prompt: String, isEnglishMode: Boolean): Flow<String> = callbackFlow {
-        val cleanKey = apiKey.trim()
-        if (cleanKey.isBlank() || cleanKey == "YOUR_DEEPSEEK_API_KEY") {
-            close(IOException("EMPTY_API_KEY"))
+    fun streamChat(key: String, prompt: String, isEnglishMode: Boolean): Flow<String> = callbackFlow {
+        if (!isValidHeaderValue(key)) {
+            close(DeepSeekException(ReplyFailure.AUTHENTICATION))
             return@callbackFlow
         }
 
@@ -88,7 +100,8 @@ class DeepSeekApiClient(
         }
 
         val root = JSONObject().apply {
-            put("model", "deepseek-chat")
+            put("model", "deepseek-flash")
+            put("thinking", JSONObject().put("type", "disabled"))
             put("stream", true)
             put("temperature", 0.35)
             put("max_tokens", 320)
@@ -108,9 +121,8 @@ class DeepSeekApiClient(
         val requestBody = root.toString().toRequestBody(jsonMediaType)
         val request = Request.Builder()
             .url(baseUrl)
-            .addHeader("Authorization", "Bearer $cleanKey")
+            .addHeader("Authorization", "Bearer $key")
             .addHeader("Accept", "text/event-stream")
-            .addHeader("Connection", "keep-alive")
             .post(requestBody)
             .build()
 
@@ -123,24 +135,27 @@ class DeepSeekApiClient(
                 try {
                     val json = JSONObject(data)
                     val choices = json.optJSONArray("choices")
-                    if (choices != null && choices.length() > 0) {
-                        val delta = choices.getJSONObject(0).optJSONObject("delta")
-                        val content = delta?.optString("content", "")
-                        if (!content.isNullOrEmpty()) {
-                            trySend(content)
-                        }
+                    val delta = choices?.optJSONObject(0)?.optJSONObject("delta")
+                    val content = delta?.opt("content") as? String
+                    if (!content.isNullOrEmpty() && trySend(content).isFailure) {
+                        close(DeepSeekException(ReplyFailure.INCOMPLETE))
                     }
-                } catch (_: Exception) {
+                } catch (error: JSONException) {
+                    close(DeepSeekException(ReplyFailure.INCOMPLETE, error))
                 }
             }
 
             override fun onFailure(eventSource: EventSource, t: Throwable?, response: Response?) {
-                val msg = response?.code?.let { "HTTP $it" } ?: t?.localizedMessage ?: "ERROR"
-                close(IOException(msg))
+                val failure = when {
+                    response != null && !response.isSuccessful -> ReplyFailure.fromHttp(response.code)
+                    t is IOException -> transportFailure(t)
+                    else -> ReplyFailure.INCOMPLETE
+                }
+                close(DeepSeekException(failure, t))
             }
 
             override fun onClosed(eventSource: EventSource) {
-                close()
+                close(DeepSeekException(ReplyFailure.INCOMPLETE))
             }
         }
 
@@ -151,3 +166,9 @@ class DeepSeekApiClient(
         }
     }.flowOn(Dispatchers.IO)
 }
+
+private fun transportFailure(error: IOException): ReplyFailure =
+    if (error is SocketTimeoutException) ReplyFailure.TIMEOUT else ReplyFailure.NETWORK
+
+private fun isValidHeaderValue(key: String) =
+    key.isNotEmpty() && key != "YOUR_DEEPSEEK_API_KEY" && key.all { it in '!'..'~' }

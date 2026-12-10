@@ -2,26 +2,33 @@ package com.notebook.parchmentai.viewmodel
 
 import android.app.Application
 import android.content.Context
-import androidx.compose.ui.geometry.Offset
+import android.content.pm.ApplicationInfo
+import android.os.SystemClock
+import android.util.Log
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.notebook.parchmentai.ml.DigitalInkHelper
 import com.notebook.parchmentai.model.Stroke
 import com.notebook.parchmentai.network.DeepSeekApiClient
+import com.notebook.parchmentai.network.DeepSeekException
+import com.notebook.parchmentai.network.ReplyFailure
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.launch
-
-const val OUT_OF_INK_MESSAGE = "我胸中笔墨已尽"
+import kotlinx.coroutines.withTimeoutOrNull
 
 data class EntryItem(
-    val id: Long = System.currentTimeMillis(),
+    val id: Long,
     val question: String,
-    val answer: String,
-    val desiredY: Float
+    val desiredY: Float,
+    val language: AppLanguage,
+    val answer: String = "",
+    val replying: Boolean = false,
+    val failure: ReplyFailure? = null
 )
 
 enum class AppLanguage(
@@ -44,86 +51,74 @@ enum class CalligraphyStyle(
 }
 
 enum class ApiKeyStatus {
-    MISSING,
-    VERIFYING,
-    VALID,
-    INVALID
+    MISSING, VERIFYING, VALID, INVALID, UNAVAILABLE
 }
 
-sealed class AppState {
-    object Ready : AppState()
-    object ModelLoading : AppState()
-    object Recognizing : AppState()
-    object DeepSeekQuerying : AppState()
+enum class InkModelStatus {
+    CHECKING, DOWNLOADING, READY, FAILED
 }
 
 class ParchmentViewModel(application: Application) : AndroidViewModel(application) {
-
     private val prefs = application.getSharedPreferences("parchment_prefs", Context.MODE_PRIVATE)
     private val inkHelper = DigitalInkHelper()
-    val deepSeekClient = DeepSeekApiClient()
+    private val deepSeekClient = DeepSeekApiClient()
+    private val logTimings = application.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE != 0
 
-    private val _appState = MutableStateFlow<AppState>(AppState.ModelLoading)
-    val appState: StateFlow<AppState> = _appState.asStateFlow()
+    private val _modelStatus = MutableStateFlow(InkModelStatus.CHECKING)
+    val modelStatus: StateFlow<InkModelStatus> = _modelStatus.asStateFlow()
 
     private val _entries = MutableStateFlow<List<EntryItem>>(emptyList())
     val entries: StateFlow<List<EntryItem>> = _entries.asStateFlow()
+    private var nextEntryId = 0L
+    private val replyJobs = mutableMapOf<Long, Job>()
 
-    private val _currentQuestionText = MutableStateFlow("")
-    val currentQuestionText: StateFlow<String> = _currentQuestionText.asStateFlow()
-
-    private val _currentStreamingAnswer = MutableStateFlow("")
-    val currentStreamingAnswer: StateFlow<String> = _currentStreamingAnswer.asStateFlow()
-
-    private val _activeAnswerPosition = MutableStateFlow(Offset(56f, 180f))
-    val activeAnswerPosition: StateFlow<Offset> = _activeAnswerPosition.asStateFlow()
-
-    private val _calligraphyStyle = MutableStateFlow(CalligraphyStyle.CURSIVE_FLOURISH)
+    private val _calligraphyStyle = MutableStateFlow(
+        CalligraphyStyle.entries.getOrElse(prefs.getInt("calligraphy_style", 0)) {
+            CalligraphyStyle.CURSIVE_FLOURISH
+        }
+    )
     val calligraphyStyle: StateFlow<CalligraphyStyle> = _calligraphyStyle.asStateFlow()
 
-    private val _appLanguage = MutableStateFlow(AppLanguage.ZH)
+    private val _appLanguage = MutableStateFlow(
+        AppLanguage.entries.find { it.code == prefs.getString("app_language", AppLanguage.ZH.code) }
+            ?: AppLanguage.ZH
+    )
     val appLanguage: StateFlow<AppLanguage> = _appLanguage.asStateFlow()
 
-    private val _apiKeyInput = MutableStateFlow("")
+    private val _apiKeyInput = MutableStateFlow(prefs.getString("deepseek_api_key", "").orEmpty())
     val apiKeyInput: StateFlow<String> = _apiKeyInput.asStateFlow()
 
     private val _apiKeyStatus = MutableStateFlow(ApiKeyStatus.MISSING)
     val apiKeyStatus: StateFlow<ApiKeyStatus> = _apiKeyStatus.asStateFlow()
 
-    @Volatile
-    private var preRecognizedCount = -1
-    @Volatile
-    private var preRecognizedText: String? = null
-    private var preRecognizeJob: Job? = null
+    private var modelJob: Job? = null
+    private var verifyJob: Job? = null
+    private var keyRevision = 0L
     private var hasWarmedUpNetwork = false
 
     init {
-        val savedKey = prefs.getString("deepseek_api_key", "") ?: ""
-        val savedLangCode = prefs.getString("app_language", AppLanguage.ZH.code) ?: AppLanguage.ZH.code
-        val savedStyleOrdinal = prefs.getInt("calligraphy_style", 0)
-
-        _apiKeyInput.value = savedKey
-        deepSeekClient.updateApiKey(savedKey)
-
-        val initialLang = AppLanguage.entries.find { it.code == savedLangCode } ?: AppLanguage.ZH
-        _appLanguage.value = initialLang
-
-        val styles = CalligraphyStyle.entries
-        _calligraphyStyle.value = styles.getOrElse(savedStyleOrdinal) { CalligraphyStyle.CURSIVE_FLOURISH }
-
-        loadLanguageModel(initialLang)
-
-        if (savedKey.isBlank()) {
-            _apiKeyStatus.value = ApiKeyStatus.MISSING
-        } else {
-            verifyAndSaveApiKey(savedKey)
-        }
+        loadLanguageModel()
+        verifyAndSaveApiKey(_apiKeyInput.value)
     }
 
-    private fun loadLanguageModel(lang: AppLanguage) {
-        _appState.value = AppState.ModelLoading
-        inkHelper.switchLanguageModel(lang.mlKitTag) { _ ->
-            _appState.value = AppState.Ready
+    fun loadLanguageModel() {
+        modelJob?.cancel()
+        val language = _appLanguage.value
+        _modelStatus.value = InkModelStatus.CHECKING
+        modelJob = viewModelScope.launch {
+            _modelStatus.value = try {
+                val ready = withTimeoutOrNull(60_000L) {
+                    inkHelper.loadModel(language.mlKitTag) {
+                        _modelStatus.value = InkModelStatus.DOWNLOADING
+                    }
+                    true
+                }
+                if (ready == true) InkModelStatus.READY else InkModelStatus.FAILED
+            } catch (error: CancellationException) {
+                throw error
+            } catch (_: Exception) {
+                InkModelStatus.FAILED
+            }
         }
     }
 
@@ -131,9 +126,7 @@ class ParchmentViewModel(application: Application) : AndroidViewModel(applicatio
         if (_appLanguage.value == lang) return
         _appLanguage.value = lang
         prefs.edit().putString("app_language", lang.code).apply()
-        preRecognizedCount = -1
-        preRecognizedText = null
-        loadLanguageModel(lang)
+        loadLanguageModel()
     }
 
     fun setCalligraphyStyle(style: CalligraphyStyle) {
@@ -142,134 +135,144 @@ class ParchmentViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     fun verifyAndSaveApiKey(rawKey: String) {
-        val cleanKey = rawKey.trim()
-        _apiKeyInput.value = cleanKey
-        deepSeekClient.updateApiKey(cleanKey)
-        prefs.edit().putString("deepseek_api_key", cleanKey).apply()
+        val key = rawKey.trim()
+        if (key != _apiKeyInput.value) {
+            keyRevision++
+            _apiKeyInput.value = key
+            prefs.edit().putString("deepseek_api_key", key).apply()
+        }
 
-        if (cleanKey.isBlank()) {
+        verifyJob?.cancel()
+        if (key.isBlank()) {
             _apiKeyStatus.value = ApiKeyStatus.MISSING
             return
         }
-
         _apiKeyStatus.value = ApiKeyStatus.VERIFYING
-        viewModelScope.launch {
-            val isValid = deepSeekClient.verifyApiKey(cleanKey)
-            _apiKeyStatus.value = if (isValid) ApiKeyStatus.VALID else ApiKeyStatus.INVALID
+        verifyJob = viewModelScope.launch {
+            _apiKeyStatus.value = when (deepSeekClient.verifyApiKey(key)) {
+                null -> ApiKeyStatus.VALID
+                ReplyFailure.AUTHENTICATION -> ApiKeyStatus.INVALID
+                else -> ApiKeyStatus.UNAVAILABLE
+            }
         }
     }
 
     fun onUserStartWriting() {
         if (!hasWarmedUpNetwork && _apiKeyStatus.value == ApiKeyStatus.VALID) {
             hasWarmedUpNetwork = true
-            viewModelScope.launch {
-                deepSeekClient.warmUpConnection()
-            }
+            viewModelScope.launch { deepSeekClient.warmUpConnection() }
         }
     }
 
-    fun triggerSpeculativeRecognition(strokesSnapshot: List<Stroke>) {
-        if (strokesSnapshot.isEmpty()) return
-        val count = strokesSnapshot.size
-        preRecognizeJob?.cancel()
-        preRecognizeJob = viewModelScope.launch {
-            val result = inkHelper.recognizeStrokes(strokesSnapshot)
-            if (!result.isNullOrBlank()) {
-                preRecognizedCount = count
-                preRecognizedText = result
+    suspend fun recognizeQuestion(strokes: List<Stroke>, language: AppLanguage): String? {
+        if (_modelStatus.value != InkModelStatus.READY || _appLanguage.value != language) return null
+        return try {
+            withTimeoutOrNull(5_000L) {
+                inkHelper.recognizeStrokes(language.mlKitTag, strokes)?.trim()?.takeIf { it.isNotEmpty() }
             }
+        } catch (error: CancellationException) {
+            throw error
+        } catch (_: Exception) {
+            null
         }
     }
 
-    fun processFinishedStrokes(strokes: List<Stroke>) {
-        if (strokes.isEmpty()) return
-
+    fun submitQuestion(
+        question: String,
+        strokes: List<Stroke>,
+        penUpAt: Long?,
+        waitMillis: Long,
+        recognizedAt: Long
+    ) {
         val top = strokes.minOf { it.topY }
-        val desiredTopY = if (top.isFinite()) top.coerceAtLeast(48f) else 180f
-        _activeAnswerPosition.value = Offset(56f, desiredTopY)
-
-        viewModelScope.launch {
-            _appState.value = AppState.Recognizing
-
-            preRecognizeJob?.join()
-            val recognizedText = if (preRecognizedCount == strokes.size && !preRecognizedText.isNullOrBlank()) {
-                preRecognizedText
-            } else {
-                inkHelper.recognizeStrokes(strokes)
-            }
-
-            preRecognizedCount = -1
-            preRecognizedText = null
-
-            val finalQuestion = recognizedText?.trim().orEmpty()
-            if (finalQuestion.isEmpty()) {
-                _appState.value = AppState.Ready
-                return@launch
-            }
-
-            _currentQuestionText.value = finalQuestion
-
-            val currentKey = deepSeekClient.getApiKey()
-            if (currentKey.isBlank() || _apiKeyStatus.value == ApiKeyStatus.MISSING || _apiKeyStatus.value == ApiKeyStatus.INVALID) {
-                commitEntry(finalQuestion, OUT_OF_INK_MESSAGE, desiredTopY)
-                return@launch
-            }
-
-            if (_apiKeyStatus.value == ApiKeyStatus.VERIFYING) {
-                val validNow = deepSeekClient.verifyApiKey(currentKey)
-                _apiKeyStatus.value = if (validNow) ApiKeyStatus.VALID else ApiKeyStatus.INVALID
-                if (!validNow) {
-                    commitEntry(finalQuestion, OUT_OF_INK_MESSAGE, desiredTopY)
-                    return@launch
-                }
-            }
-
-            _appState.value = AppState.DeepSeekQuerying
-            _currentStreamingAnswer.value = ""
-
-            val sb = StringBuilder()
-            var hasFailed = false
-
-            deepSeekClient.streamChat(
-                prompt = finalQuestion,
-                isEnglishMode = (_appLanguage.value == AppLanguage.EN)
-            ).catch {
-                hasFailed = true
-                _apiKeyStatus.value = ApiKeyStatus.INVALID
-            }.collect { token ->
-                sb.append(token)
-                _currentStreamingAnswer.value = sb.toString()
-            }
-
-            val finalAnswer = if (hasFailed || sb.isBlank()) {
-                OUT_OF_INK_MESSAGE
-            } else {
-                sb.toString()
-            }
-
-            commitEntry(finalQuestion, finalAnswer, desiredTopY)
+        val entry = EntryItem(
+            id = nextEntryId++,
+            question = question,
+            desiredY = if (top.isFinite()) top.coerceAtLeast(48f) else 180f,
+            language = _appLanguage.value
+        )
+        _entries.value = _entries.value + entry
+        if (logTimings && penUpAt != null) {
+            val elapsed = SystemClock.uptimeMillis() - penUpAt
+            Log.d(
+                "ParchmentLatency",
+                "entry=${entry.id} language=${entry.language.code} pause_ms=$waitMillis " +
+                    "pen_up_to_recognition_ms=${recognizedAt - penUpAt} pen_up_to_submit_ms=$elapsed"
+            )
         }
+        requestReply(entry, penUpAt)
     }
 
-    private fun commitEntry(question: String, answer: String, desiredY: Float) {
-        _entries.value = _entries.value + EntryItem(
-            question = question,
-            answer = answer,
-            desiredY = desiredY
-        )
-        _currentStreamingAnswer.value = ""
-        _currentQuestionText.value = ""
-        _appState.value = AppState.Ready
+    fun retryReply(id: Long) {
+        val entry = _entries.value.find { it.id == id } ?: return
+        if (entry.failure != null) requestReply(entry, penUpAt = null)
+    }
+
+    private fun requestReply(entry: EntryItem, penUpAt: Long?) {
+        val key = _apiKeyInput.value
+        val keyStatus = _apiKeyStatus.value
+        val failure = when {
+            key.isBlank() -> ReplyFailure.MISSING_KEY
+            keyStatus == ApiKeyStatus.INVALID -> ReplyFailure.AUTHENTICATION
+            else -> null
+        }
+        if (failure != null) {
+            updateEntry(entry.id) { it.copy(failure = failure) }
+            return
+        }
+
+        val revision = keyRevision
+        updateEntry(entry.id) { it.copy(replying = true, answer = "", failure = null) }
+        val job = viewModelScope.launch(start = CoroutineStart.LAZY) {
+            val requestStarted = SystemClock.uptimeMillis()
+            val answer = StringBuilder()
+            try {
+                deepSeekClient.streamChat(key, entry.question, entry.language == AppLanguage.EN).collect { text ->
+                    if (answer.isEmpty()) {
+                        updateKeyStatus(revision, ApiKeyStatus.VALID)
+                        if (logTimings && penUpAt != null) {
+                            val now = SystemClock.uptimeMillis()
+                            Log.d(
+                                "ParchmentLatency",
+                                "entry=${entry.id} request_to_first_text_ms=${now - requestStarted} " +
+                                    "pen_up_to_first_text_ms=${now - penUpAt}"
+                            )
+                        }
+                    }
+                    answer.append(text)
+                    updateEntry(entry.id) { it.copy(answer = answer.toString()) }
+                }
+                updateEntry(entry.id) {
+                    it.copy(replying = false, failure = if (answer.isBlank()) ReplyFailure.INCOMPLETE else null)
+                }
+            } catch (error: DeepSeekException) {
+                if (error.failure == ReplyFailure.AUTHENTICATION) {
+                    updateKeyStatus(revision, ApiKeyStatus.INVALID)
+                }
+                updateEntry(entry.id) { it.copy(replying = false, failure = error.failure) }
+            } finally {
+                replyJobs.remove(entry.id)
+            }
+        }
+        replyJobs[entry.id] = job
+        job.start()
+    }
+
+    private fun updateKeyStatus(revision: Long, status: ApiKeyStatus) {
+        if (revision != keyRevision) return
+        verifyJob?.cancel()
+        _apiKeyStatus.value = status
+    }
+
+    private inline fun updateEntry(id: Long, transform: (EntryItem) -> EntryItem) {
+        _entries.value = _entries.value.map { if (it.id == id) transform(it) else it }
     }
 
     fun clearPage() {
-        preRecognizeJob?.cancel()
-        preRecognizedCount = -1
-        preRecognizedText = null
+        val pending = replyJobs.values.toList()
+        replyJobs.clear()
         _entries.value = emptyList()
-        _currentStreamingAnswer.value = ""
-        _currentQuestionText.value = ""
-        _appState.value = AppState.Ready
+        pending.forEach { it.cancel() }
     }
 
     override fun onCleared() {

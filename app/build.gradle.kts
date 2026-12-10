@@ -54,7 +54,7 @@ dependencies {
     implementation(libs.androidx.material3)
 
     // Google ML Kit 离线数字手写识别 (Digital Ink Recognition)
-    implementation("com.google.mlkit:digital-ink-recognition:18.1.0")
+    implementation("com.google.mlkit:digital-ink-recognition:19.0.0")
 
     // 网络请求与 DeepSeek SSE 流式调用 (OkHttp + SSE)
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
@@ -63,4 +63,7 @@ dependencies {
 
     // 协程支持
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
+
+    testImplementation("junit:junit:4.13.2")
+    testImplementation("com.squareup.okhttp3:mockwebserver:4.12.0")
 }
